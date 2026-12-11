@@ -11,11 +11,16 @@
   <link rel="apple-touch-icon" href="icon-192x192.png">
   <link rel="manifest" href="manifest.json">
   <title>Trip Master</title>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script
     src="https://cdn.jsdelivr.net/npm/chartjs-plugin-annotation@3.0.1/dist/chartjs-plugin-annotation.min.js"></script>
   <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
-  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script>
+    if (typeof maplibregl === 'undefined') {
+      document.write('<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"><\/script>');
+    }
+  </script>
   <link
     href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Syne:wght@400;600;800&display=swap"
     rel="stylesheet">
@@ -531,10 +536,12 @@
     .battery-fill::before {
       content: '';
       position: absolute;
-      inset: 0;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      left: 0;
       border-radius: 2px;
       pointer-events: none;
-      /* curvatura cilindrica 3D del corpo */
       background: linear-gradient(180deg,
         rgba(255, 255, 255, 0.5) 0%,
         rgba(255, 255, 255, 0) 16%,
@@ -811,6 +818,34 @@
       color: #000;
       border-color: #ff9100;
       box-shadow: 0 2px 8px rgba(255, 145, 0, 0.4);
+    }
+
+    .map-gps-status {
+      position: absolute;
+      bottom: 6px;
+      left: 6px;
+      z-index: 20;
+      background: var(--card-bg);
+      border: 1px solid var(--border-color);
+      color: var(--label-color);
+      border-radius: 8px;
+      padding: 3px 6px;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.5rem;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      box-shadow: var(--card-shadow);
+      pointer-events: none;
+    }
+
+    .map-gps-status.ok {
+      color: var(--secondary);
+      border-color: var(--secondary);
+    }
+
+    .map-gps-status.error {
+      color: var(--danger);
+      border-color: var(--danger);
     }
 
     /* POI Panel */
@@ -1111,7 +1146,6 @@
       box-shadow: var(--card-shadow-hover);
     }
 
-    /* Chart header bar */
     .chart-header {
       display: flex;
       align-items: center;
@@ -1242,7 +1276,6 @@
       }
     }
 
-    /* Canvas area */
     .chart-canvas-area {
       flex: 1;
       min-height: 0;
@@ -2418,7 +2451,6 @@
       display: none;
     }
 
-    /* Proportional scaling for maximized cards */
     .card-maximized .pf-row {
       gap: 16px;
     }
@@ -2761,6 +2793,7 @@
       <div class="map-wrapper">
         <div id="map"></div>
         <div id="map3d"></div>
+        <div class="map-gps-status" id="mapGpsStatus">GPS...</div>
         <div class="map-zoom-group" id="mapZoomGroup">
           <button class="map-zoom-btn" onclick="mapZoomOut()" title="Zoom Out">−</button>
           <button class="map-zoom-btn" onclick="mapCenterOnGPS()" title="Center on current GPS position">🧿</button>
@@ -3077,7 +3110,6 @@
     };
     let lastWeatherWindSpeed = 0;
     let lastWeatherWindDir = null;
-    let energyFlowAnim = null;
     let drivingStyle = {
       accelScore: 100,
       brakeScore: 100,
@@ -3096,17 +3128,55 @@
     const ICE_EFFICIENCY_CACHE_KEY = 'tripmaster_ice_efficiency';
     let isEfficiencyManualOverride = false;
 
-    function initializeSystem() {
-      setupMap();
-      setupCharts();
-      setupSegmentedControl();
-      updateBattery();
-      loadPoiPrefs();
-      restoreLastSettings();
-      fetchIceFuelPrice();
-      fetchIceEfficiency();
-      updateFeatures(0, 0, 0, 0);
+    function safeRun(label, fn) {
+      try {
+        fn();
+      } catch (e) {
+        console.error('Start-up step failed: ' + label, e);
+      }
+    }
 
+    let webglSupportCache = null;
+
+    function getWebGLSupport() {
+      if (webglSupportCache !== null) return webglSupportCache;
+      try {
+        const c2 = document.createElement('canvas');
+        if (c2.getContext('webgl2')) {
+          webglSupportCache = 2;
+          return webglSupportCache;
+        }
+        const c1 = document.createElement('canvas');
+        if (c1.getContext('webgl') || c1.getContext('experimental-webgl')) {
+          webglSupportCache = 1;
+          return webglSupportCache;
+        }
+      } catch (e) { }
+      webglSupportCache = 0;
+      return webglSupportCache;
+    }
+
+    function showMapUnavailable(message) {
+      const el = document.getElementById('map');
+      if (!el) return;
+      el.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;min-height:60px;padding:16px;text-align:center;font-family:\'JetBrains Mono\',monospace;font-size:0.6rem;line-height:1.6;color:var(--label-color);">' + message + '</div>';
+    }
+
+    function initializeSystem() {
+      safeRun('map', setupMap);
+      safeRun('GPS', function () {
+        setTimeout(askGpsFix, 600);
+      });
+      safeRun('charts', setupCharts);
+      safeRun('segmented control', setupSegmentedControl);
+      safeRun('battery', updateBattery);
+      safeRun('POI preferences', loadPoiPrefs);
+      safeRun('saved settings', restoreLastSettings);
+      safeRun('ICE fuel price', fetchIceFuelPrice);
+      safeRun('ICE efficiency', fetchIceEfficiency);
+      safeRun('features', function () { updateFeatures(0, 0, 0, 0); });
+
+      if (autosaveInterval) clearInterval(autosaveInterval);
       autosaveInterval = setInterval(saveLastSettings, 60000);
 
       window.onclick = function (event) {
@@ -3116,7 +3186,9 @@
       };
 
       if ('wakeLock' in navigator) {
-        navigator.wakeLock.request('screen').catch(() => { });
+        try {
+          navigator.wakeLock.request('screen').catch(function () { });
+        } catch (e) { }
       }
     }
 
@@ -3133,7 +3205,11 @@
     }
 
     function saveProfiles(profiles) {
-      localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
+      try {
+        localStorage.setItem(PROFILES_KEY, JSON.stringify(profiles));
+      } catch (e) {
+        console.warn('Cannot save profiles', e);
+      }
     }
 
     function getPoiPrefs() {
@@ -3145,7 +3221,9 @@
     }
 
     function savePoiPrefs() {
-      localStorage.setItem(POI_PREFS_KEY, JSON.stringify(poiTypeEnabled));
+      try {
+        localStorage.setItem(POI_PREFS_KEY, JSON.stringify(poiTypeEnabled));
+      } catch (e) { }
     }
 
     function loadPoiPrefs() {
@@ -3315,12 +3393,7 @@
           poiBtn.classList.add('active');
           poiPanel.classList.add('visible');
           poiPanel.classList.remove('minimized');
-          poiPanel.addEventListener('click', function (e) {
-            if (poiPanel.classList.contains('minimized')) {
-              e.stopPropagation();
-              expandPoiPanel();
-            }
-          });
+          bindPoiPanelClick(poiPanel);
           startPoiMinimizeTimer();
           startPoiWatchdog();
           (async function () {
@@ -3729,143 +3802,326 @@
       return el;
     }
 
-    function setupMap() {
-      const lightStyle = 'https://tiles.openfreemap.org/styles/liberty';
-      const ROME_LNG = 12.5113;
-      const ROME_LAT = 41.8919;
+    const MAP_VECTOR_STYLE = 'https://tiles.openfreemap.org/styles/liberty';
+    const MAP_RASTER_STYLE = {
+      version: 8,
+      sources: {
+        carto: {
+          type: 'raster',
+          tiles: [
+            'https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
+            'https://a.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png',
+            'https://b.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}.png'
+          ],
+          tileSize: 256,
+          maxzoom: 20,
+          attribution: 'OpenStreetMap, CARTO'
+        }
+      },
+      layers: [{
+        id: 'carto-layer',
+        type: 'raster',
+        source: 'carto'
+      }]
+    };
+    const ROME_LNG = 12.5113;
+    const ROME_LAT = 41.8919;
 
-      map = new maplibregl.Map({
-        container: 'map',
-        style: lightStyle,
-        center: [ROME_LNG, ROME_LAT],
-        zoom: 13,
-        pitch: 0,
-        bearing: 0,
-        antialias: true
+    let map2dLayersAdded = false;
+    let map2dStyleReady = false;
+    let map2dStyleFallback = false;
+    let gpsPending = false;
+    let gpsFirstFixDone = false;
+    let gpsFixCount = 0;
+    let gpsRetryTimer = null;
+    let gpsStatusEl = null;
+    let gpsFallbackMarkerDone = false;
+
+    function setGpsStatus(state, text) {
+      if (!gpsStatusEl) gpsStatusEl = document.getElementById('mapGpsStatus');
+      if (!gpsStatusEl) return;
+      gpsStatusEl.textContent = text;
+      gpsStatusEl.className = 'map-gps-status' + (state ? ' ' + state : '');
+    }
+
+    function gpsErrorText(err) {
+      if (err && err.code === 1) return 'GPS blocked';
+      if (err && err.code === 2) return 'GPS no signal';
+      if (err && err.code === 3) return 'GPS timeout';
+      return 'GPS error';
+    }
+
+    function placePositionMarker(lat, lng) {
+      if (!map) return;
+      if (positionMarker) {
+        positionMarker.setLngLat([lng, lat]);
+        return;
+      }
+      try {
+        positionMarker = new maplibregl.Marker({
+          element: createBlueMarkerElement(),
+          anchor: 'center'
+        }).setLngLat([lng, lat]).addTo(map);
+      } catch (e) {
+        console.warn('Cannot place the GPS marker', e);
+      }
+    }
+
+    function onGpsFix(pos) {
+      gpsPending = false;
+      gpsFixCount++;
+      setGpsStatus('ok', 'GPS OK');
+      if (gpsRetryTimer) {
+        clearTimeout(gpsRetryTimer);
+        gpsRetryTimer = null;
+      }
+      placePositionMarker(pos.coords.latitude, pos.coords.longitude);
+      if (gpsFirstFixDone) return;
+      gpsFirstFixDone = true;
+      gpsFallbackMarkerDone = false;
+      if (map) {
+        try {
+          map.jumpTo({
+            center: [pos.coords.longitude, pos.coords.latitude]
+          });
+          if (savedZoom2d === null) map.setZoom(15);
+        } catch (e) { }
+      }
+      fetchWeather(pos.coords.latitude, pos.coords.longitude);
+    }
+
+    function onGpsError(err) {
+      gpsPending = false;
+      console.warn('GPS error:', err && err.message);
+      setGpsStatus('error', gpsErrorText(err));
+      if (!gpsFirstFixDone && !gpsFallbackMarkerDone) {
+        gpsFallbackMarkerDone = true;
+        placePositionMarker(ROME_LAT, ROME_LNG);
+        fetchWeather(ROME_LAT, ROME_LNG);
+      }
+      if (!gpsRetryTimer) {
+        gpsRetryTimer = setTimeout(function () {
+          gpsRetryTimer = null;
+          askGpsFix();
+        }, (err && err.code === 1) ? 60000 : 15000);
+      }
+    }
+
+    function askGpsFix() {
+      if (!navigator.geolocation) {
+        setGpsStatus('error', 'GPS not available');
+        return;
+      }
+      if (gpsPending) return;
+      gpsPending = true;
+      try {
+        navigator.geolocation.getCurrentPosition(onGpsFix, onGpsError, {
+          enableHighAccuracy: true,
+          maximumAge: 2000,
+          timeout: 20000
+        });
+      } catch (e) {
+        onGpsError({
+          code: 2,
+          message: String(e)
+        });
+      }
+    }
+
+    function add2dMapLayers() {
+      if (!map || map.getSource('trip-path-2d')) return;
+
+      map.addSource('trip-path-2d', {
+        type: 'geojson',
+        data: {
+          type: 'Feature',
+          geometry: {
+            type: 'LineString',
+            coordinates: []
+          }
+        }
+      });
+      pathLine = map.getSource('trip-path-2d');
+      map.addLayer({
+        id: 'trip-path-2d-layer',
+        type: 'line',
+        source: 'trip-path-2d',
+        layout: {
+          'line-join': 'round',
+          'line-cap': 'round'
+        },
+        paint: {
+          'line-color': '#e21017',
+          'line-width': 6,
+          'line-opacity': 1
+        }
       });
 
-      map.on('load', () => {
-        map.addSource('trip-path-2d', {
-          type: 'geojson',
-          data: {
-            type: 'Feature',
-            geometry: {
-              type: 'LineString',
-              coordinates: []
-            }
-          }
-        });
-        pathLine = map.getSource('trip-path-2d');
-        map.addLayer({
-          id: 'trip-path-2d-layer',
-          type: 'line',
-          source: 'trip-path-2d',
-          layout: {
-            'line-join': 'round',
-            'line-cap': 'round'
-          },
-          paint: {
-            'line-color': '#e21017',
-            'line-width': 6,
-            'line-opacity': 1
-          }
-        });
-        map.addSource('route-heatmap-static', {
-          type: 'geojson',
-          data: {
-            type: 'FeatureCollection',
-            features: []
-          }
-        });
-        map.addLayer({
-          id: 'route-heatmap-static-layer',
-          type: 'line',
-          source: 'route-heatmap-static',
-          layout: {
-            'line-join': 'round',
-            'line-cap': 'round'
-          },
-          paint: {
-            'line-color': ['get', 'color'],
-            'line-width': 6,
-            'line-opacity': 1
-          }
-        });
-        map.addSource('route-heatmap-live', {
-          type: 'geojson',
-          data: {
-            type: 'FeatureCollection',
-            features: []
-          }
-        });
-        map.addLayer({
-          id: 'route-heatmap-live-layer',
-          type: 'line',
-          source: 'route-heatmap-live',
-          layout: {
-            'line-join': 'round',
-            'line-cap': 'round'
-          },
-          paint: {
-            'line-color': ['get', 'color'],
-            'line-width': 6,
-            'line-opacity': 1
-          }
-        });
-
-        if (navigator.geolocation) {
-          navigator.geolocation.getCurrentPosition(
-            (pos) => {
-              const {
-                latitude,
-                longitude
-              } = pos.coords;
-              map.setCenter([longitude, latitude]);
-              if (savedZoom2d === null) map.setZoom(15);
-              positionMarker = new maplibregl.Marker({
-                element: createBlueMarkerElement(),
-                anchor: 'center'
-              })
-                .setLngLat([longitude, latitude])
-                .addTo(map);
-              fetchWeather(latitude, longitude);
-            },
-            () => {
-              positionMarker = new maplibregl.Marker({
-                element: createBlueMarkerElement(),
-                anchor: 'center'
-              })
-                .setLngLat([ROME_LNG, ROME_LAT])
-                .addTo(map);
-              fetchWeather(ROME_LAT, ROME_LNG);
-            }, {
-            enableHighAccuracy: true
-          }
-          );
-        } else {
-          positionMarker = new maplibregl.Marker({
-            element: createBlueMarkerElement(),
-            anchor: 'center'
-          })
-            .setLngLat([ROME_LNG, ROME_LAT])
-            .addTo(map);
-          fetchWeather(ROME_LAT, ROME_LNG);
+      map.addSource('route-heatmap-static', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: []
         }
+      });
+      map.addLayer({
+        id: 'route-heatmap-static-layer',
+        type: 'line',
+        source: 'route-heatmap-static',
+        layout: {
+          'line-join': 'round',
+          'line-cap': 'round'
+        },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 6,
+          'line-opacity': 1
+        }
+      });
 
-        if (savedZoom2d !== null) map.setZoom(savedZoom2d);
-        map.on('zoomend', function () {
-          savedZoom2d = map.getZoom();
-          saveLastSettings();
-        });
+      map.addSource('route-heatmap-live', {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: []
+        }
+      });
+      map.addLayer({
+        id: 'route-heatmap-live-layer',
+        type: 'line',
+        source: 'route-heatmap-live',
+        layout: {
+          'line-join': 'round',
+          'line-cap': 'round'
+        },
+        paint: {
+          'line-color': ['get', 'color'],
+          'line-width': 6,
+          'line-opacity': 1
+        }
       });
     }
 
+    function on2dZoomEnd() {
+      if (!map) return;
+      savedZoom2d = map.getZoom();
+      saveLastSettings();
+    }
+
+    function on2dMapLoaded() {
+      if (!map) return;
+      map2dStyleReady = true;
+      try {
+        map.resize();
+      } catch (e) { }
+      if (!map2dLayersAdded) {
+        map2dLayersAdded = true;
+        try {
+          add2dMapLayers();
+        } catch (e) {
+          console.error('Map layers failed', e);
+        }
+      }
+      if (savedZoom2d !== null) {
+        try {
+          map.setZoom(savedZoom2d);
+        } catch (e) { }
+      }
+      map.off('zoomend', on2dZoomEnd);
+      map.on('zoomend', on2dZoomEnd);
+      askGpsFix();
+    }
+
+    function switchToRasterStyle() {
+      if (!map || map2dStyleFallback) return;
+      map2dStyleFallback = true;
+      console.warn('Map: use the light raster style.');
+      map2dLayersAdded = false;
+      try {
+        map.setStyle(MAP_RASTER_STYLE);
+      } catch (e) {
+        showMapUnavailable('Map tiles are not reachable. Tracking and charts still work.');
+      }
+    }
+
+    function setupMap() {
+      if (map) return;
+      if (typeof maplibregl === 'undefined' || !maplibregl.Map) {
+        showMapUnavailable('Map library not available. Tracking and charts still work.');
+        return;
+      }
+      const gl = getWebGLSupport();
+      if (!gl) {
+        showMapUnavailable('Map is not supported by this browser. Tracking and charts still work.');
+        return;
+      }
+      try {
+        map = new maplibregl.Map({
+          container: 'map',
+          style: (gl < 2) ? MAP_RASTER_STYLE : MAP_VECTOR_STYLE,
+          center: [ROME_LNG, ROME_LAT],
+          zoom: 13,
+          pitch: 0,
+          bearing: 0,
+          antialias: false,
+          preserveDrawingBuffer: false
+        });
+      } catch (e) {
+        console.error('Map start failed', e);
+        map = null;
+        showMapUnavailable('The map could not start on this browser. Tracking and charts still work.');
+        return;
+      }
+
+      map.on('load', on2dMapLoaded);
+
+      map.on('style.load', function () {
+        if (!map2dLayersAdded) {
+          map2dLayersAdded = true;
+          try {
+            add2dMapLayers();
+          } catch (e) {
+            console.error('Map layers failed', e);
+          }
+          try {
+            map.resize();
+          } catch (e) { }
+          askGpsFix();
+        }
+      });
+
+      let mapLoadErrors = 0;
+      map.on('error', function (e) {
+        const message = (e && e.error && e.error.message) || 'unknown';
+        console.warn('Map error:', message);
+        if (map2dStyleReady) return;
+        mapLoadErrors++;
+        const style = map.getStyle();
+        if (!style || !style.layers || style.layers.length === 0 || mapLoadErrors >= 4) {
+          switchToRasterStyle();
+        }
+      });
+
+      setTimeout(function () {
+        if (map && !map2dStyleReady && !map.isStyleLoaded()) switchToRasterStyle();
+      }, 15000);
+
+      setTimeout(function () {
+        if (map) {
+          try {
+            map.resize();
+          } catch (e) { }
+        }
+      }, 600);
+    }
+
     function setup3DMap(lat, lng) {
+      if (typeof maplibregl === 'undefined' || !maplibregl.Map || !getWebGLSupport()) return;
       const lightStyle = 'https://tiles.openfreemap.org/styles/liberty';
 
       map3d = new maplibregl.Map({
         container: 'map3d',
-        style: lightStyle,
+        style: (getWebGLSupport() < 2) ? MAP_RASTER_STYLE : lightStyle,
         center: [lng, lat],
         zoom: 15,
         pitch: 60,
@@ -3962,9 +4218,11 @@
     }
 
     function toggle3DMap() {
+      if (!map) return;
       const btn = document.getElementById('btn3DToggle');
       const map3dEl = document.getElementById('map3d');
       const mapEl = document.getElementById('map');
+      if (!map || !map3dEl || !mapEl) return;
       const center = map.getCenter();
 
       if (!is3DMode) {
@@ -3975,7 +4233,18 @@
         map3dEl.style.display = 'block';
 
         if (!map3d) {
-          setup3DMap(center.lat, center.lng);
+          try {
+            setup3DMap(center.lat, center.lng);
+          } catch (e) {
+            console.error('3D map failed', e);
+            map3d = null;
+            is3DMode = false;
+            btn.textContent = '🌍';
+            btn.classList.remove('active');
+            map3dEl.style.display = 'none';
+            mapEl.style.display = 'block';
+            return;
+          }
           if (isWeatherOverlayOn && weatherOverlayTimestamp) {
             const applyAfterLoad = function () {
               addWeatherOverlayToMap(map3d, weatherOverlayTimestamp);
@@ -4046,7 +4315,10 @@
     }
 
     function mapCenterOnGPS() {
-      if (!navigator.geolocation) return;
+      if (!navigator.geolocation) {
+        setGpsStatus('error', 'GPS not available');
+        return;
+      }
       navigator.geolocation.getCurrentPosition(function (pos) {
         const {
           latitude,
@@ -4057,8 +4329,12 @@
           center: [longitude, latitude],
           duration: 400
         });
-      }, function () { }, {
-        enableHighAccuracy: true
+      }, function (err) {
+        setGpsStatus('error', gpsErrorText(err));
+      }, {
+        enableHighAccuracy: true,
+        maximumAge: 5000,
+        timeout: 15000
       });
     }
 
@@ -4155,6 +4431,11 @@
     }
 
     function setupCharts() {
+      if (altChart) return;
+      if (typeof Chart === 'undefined') {
+        console.error('Chart library not available.');
+        return;
+      }
       const isDark = currentTheme === 'dark';
       const tickColor = isDark ? '#4a5568' : '#8892a0';
       const gridColor = isDark ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.06)';
@@ -4519,7 +4800,8 @@
       document.getElementById('btnStart').classList.add('active');
       document.getElementById('btnStop').disabled = false;
       document.getElementById('btnReset').disabled = true;
-      document.querySelector('.header-btns button[title="EV Profiles"]').classList.add('trip-locked');
+      var profilesBtn = document.querySelector('.header-btns button[title="EV Profiles"]');
+      if (profilesBtn) profilesBtn.classList.add('trip-locked');
       document.getElementById('vehicleWeight').parentElement.classList.add('trip-locked');
       document.getElementById('elecPrice').parentElement.classList.add('trip-locked');
       document.getElementById('gpsPollingGroup').classList.add('trip-locked');
@@ -4538,14 +4820,23 @@
       }, 1000);
 
       const intervalMs = parseInt(document.getElementById('gpsPolling').value) * 1000;
+      if (!navigator.geolocation) {
+        setGpsStatus('error', 'GPS not available');
+      }
       if (navigator.geolocation) {
         pollInterval = navigator.geolocation.watchPosition((pos) => {
           const now = Date.now();
           if (!lastPoint || !lastPoint.time || (now - lastPoint.time) >= intervalMs) {
             updateLocation(pos);
           }
-        }, null, {
-          enableHighAccuracy: true
+        }, function (err) {
+          console.warn('GPS watch error:', err && err.message);
+          setGpsStatus('error', gpsErrorText(err));
+          setTimeout(askGpsFix, 5000);
+        }, {
+          enableHighAccuracy: true,
+          maximumAge: 1000,
+          timeout: 30000
         });
       }
 
@@ -4558,7 +4849,8 @@
       document.getElementById('btnStart').classList.remove('active');
       document.getElementById('btnStop').disabled = true;
       document.getElementById('btnReset').disabled = false;
-      document.querySelector('.header-btns button[title="EV Profiles"]').classList.remove('trip-locked');
+      var profilesBtnStop = document.querySelector('.header-btns button[title="EV Profiles"]');
+      if (profilesBtnStop) profilesBtnStop.classList.remove('trip-locked');
       document.getElementById('vehicleWeight').parentElement.classList.remove('trip-locked');
       document.getElementById('elecPrice').parentElement.classList.remove('trip-locked');
       document.getElementById('gpsPollingGroup').classList.remove('trip-locked');
@@ -4707,8 +4999,7 @@
       }
 
       resetRouteHeatMap();
-      initializeSystem();
-      setupCharts();
+      safeRun('charts', setupCharts);
       updateEnergyFlow(0, 0, 22);
       updateBattery();
       computeRangeEstimate();
@@ -4719,6 +5010,7 @@
     const LAST_SETTINGS_KEY = 'tripmaster_last_settings';
 
     function saveLastSettings() {
+      if (!document.getElementById('vehicleWeight')) return;
       var settings = {
         vehicleWeight: document.getElementById('vehicleWeight').value,
         windSpeed: document.getElementById('windSpeed').value,
@@ -4734,7 +5026,9 @@
         mapZoom2d: map ? map.getZoom() : (savedZoom2d !== null ? savedZoom2d : 13),
         mapZoom3d: map3d ? map3d.getZoom() : (savedZoom3d !== null ? savedZoom3d : 15)
       };
-      localStorage.setItem(LAST_SETTINGS_KEY, JSON.stringify(settings));
+      try {
+        localStorage.setItem(LAST_SETTINGS_KEY, JSON.stringify(settings));
+      } catch (e) { }
     }
 
     function restoreLastSettings() {
@@ -4798,6 +5092,7 @@
     }
 
     function updateLocation(pos) {
+      setGpsStatus('ok', 'GPS OK');
       const {
         latitude,
         longitude,
@@ -4830,6 +5125,16 @@
           map3dCoords.push([longitude, latitude]);
           const currentTripCoords = map3dCoords.slice(currentTripStartIndex);
 
+          if (pathLine && map3dCoords.length >= 2) {
+            pathLine.setData({
+              type: 'Feature',
+              geometry: {
+                type: 'LineString',
+                coordinates: currentTripCoords
+              }
+            });
+          }
+
           if (map3dCoords.length >= 2) {
             const prev = map3dCoords[map3dCoords.length - 2];
             const dLon = longitude - prev[0];
@@ -4839,11 +5144,13 @@
           }
 
           const mapBearing = isHeadingUp ? lastHeading : 0;
-          map.easeTo({
-            center: [longitude, latitude],
-            bearing: mapBearing,
-            duration: 300
-          });
+          if (map) {
+            map.easeTo({
+              center: [longitude, latitude],
+              bearing: mapBearing,
+              duration: 300
+            });
+          }
 
           if (positionMarker) positionMarker.setLngLat([longitude, latitude]);
 
@@ -4977,6 +5284,7 @@
     }
 
     function updateCharts(dist, alt, cons, speedKmh) {
+      if (!altChart || !consChart || !speedChart || !energyChart) return;
       const distKm = parseFloat((dist / 1000).toFixed(3));
 
       altChart.data.datasets[0].data.push({
@@ -5179,6 +5487,17 @@
     const poiMarkersMap2d = {};
     const poiMarkersMap3d = {};
 
+    const OVERPASS_ENDPOINTS = [
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
+      'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+    ];
+    const OVERPASS_TIMEOUT_MS = 20000;
+    const POI_CACHE_KEY = 'tripmaster_poi_cache';
+    const POI_CACHE_TTL_MS = 600000;
+    const POI_CACHE_GRID_DEG = 0.1;
+    var poiMessageTimer = null;
+
     const poiTypeEnabled = {
       mobile_patrol: false,
       speed_camera: false,
@@ -5258,37 +5577,142 @@
       return el;
     }
 
-    async function fetchOsmPoi(poi, bbox) {
-      var query = poi.overpassQuery(bbox);
+    function flashPoiMessage(text) {
+      var el = document.getElementById('poiLoadingLabel');
+      if (!el) return;
+      el.textContent = text;
+      el.style.display = 'block';
+      clearTimeout(poiMessageTimer);
+      poiMessageTimer = setTimeout(function () {
+        el.style.display = 'none';
+      }, 5000);
+    }
+
+    function snapPoiBbox(bbox) {
+      var parts = bbox.split(',').map(parseFloat);
+      var south = Math.floor(parts[0] / POI_CACHE_GRID_DEG) * POI_CACHE_GRID_DEG;
+      var west = Math.floor(parts[1] / POI_CACHE_GRID_DEG) * POI_CACHE_GRID_DEG;
+      var north = Math.ceil(parts[2] / POI_CACHE_GRID_DEG) * POI_CACHE_GRID_DEG;
+      var east = Math.ceil(parts[3] / POI_CACHE_GRID_DEG) * POI_CACHE_GRID_DEG;
+      return [south, west, north, east].map(function (v) {
+        return v.toFixed(3);
+      }).join(',');
+    }
+
+    function readPoiCache() {
       try {
-        var res = await fetch('https://overpass-api.de/api/interpreter', {
+        return JSON.parse(localStorage.getItem(POI_CACHE_KEY)) || {};
+      } catch (e) {
+        return {};
+      }
+    }
+
+    function readCachedPoiPoints(poiId, bbox) {
+      var cache = readPoiCache();
+      var entry = cache[poiId + '@' + bbox];
+      if (!entry || Date.now() - entry.t > POI_CACHE_TTL_MS) return null;
+      return entry.points;
+    }
+
+    function readLatestCachedPoiPoints(poiId) {
+      var cache = readPoiCache();
+      var prefix = poiId + '@';
+      var latest = null;
+      for (var key in cache) {
+        if (key.indexOf(prefix) !== 0) continue;
+        if (!latest || cache[key].t > latest.t) latest = cache[key];
+      }
+      return latest ? latest.points : null;
+    }
+
+    function writeCachedPoiPoints(poiId, bbox, points) {
+      var cache = readPoiCache();
+      var now = Date.now();
+      for (var key in cache) {
+        if (now - cache[key].t > POI_CACHE_TTL_MS) delete cache[key];
+      }
+      cache[poiId + '@' + bbox] = {
+        t: now,
+        points: points
+      };
+      try {
+        localStorage.setItem(POI_CACHE_KEY, JSON.stringify(cache));
+      } catch (e) {
+        console.warn('POI cache write failed:', e);
+      }
+    }
+
+    async function postOverpassQuery(endpoint, query) {
+      var controller = new AbortController();
+      var timer = setTimeout(function () {
+        controller.abort();
+      }, OVERPASS_TIMEOUT_MS);
+      try {
+        var res = await fetch(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/x-www-form-urlencoded'
           },
-          body: 'data=' + encodeURIComponent(query)
+          body: 'data=' + encodeURIComponent(query),
+          signal: controller.signal
         });
         if (res.status === 429) {
-          var e = new Error('rate_limited');
-          e.isRateLimit = true;
-          throw e;
+          var rateError = new Error('rate_limited');
+          rateError.isRateLimit = true;
+          throw rateError;
         }
         if (!res.ok) throw new Error('Overpass HTTP ' + res.status);
-        var data = await res.json();
-        return (data.elements || []).map(function (el) {
-          return {
-            lat: el.lat !== undefined ? el.lat : (el.center ? el.center.lat : null),
-            lon: el.lon !== undefined ? el.lon : (el.center ? el.center.lon : null),
-            name: (el.tags && (el.tags.name || el.tags['name:en'] || el.tags.description)) || null
-          };
-        }).filter(function (p) {
-          return p.lat !== null && p.lon !== null;
-        });
-      } catch (e) {
-        if (e.isRateLimit) throw e;
-        console.warn('OSM POI fetch failed for ' + poi.id + ':', e);
-        return [];
+        var text = await res.text();
+        var data;
+        try {
+          data = JSON.parse(text);
+        } catch (e) {
+          throw new Error('Overpass invalid response');
+        }
+        if (data.remark) throw new Error('Overpass remark: ' + data.remark);
+        if (data.error) throw new Error('Overpass error: ' + data.error);
+        return data;
+      } finally {
+        clearTimeout(timer);
       }
+    }
+
+    async function fetchOsmPoi(poi, bbox) {
+      var snappedBbox = snapPoiBbox(bbox);
+      var cached = readCachedPoiPoints(poi.id, snappedBbox);
+      if (cached) return cached;
+      var query = poi.overpassQuery(snappedBbox);
+      var rateLimited = false;
+      for (var i = 0; i < OVERPASS_ENDPOINTS.length; i++) {
+        try {
+          var data = await postOverpassQuery(OVERPASS_ENDPOINTS[i], query);
+          var points = (data.elements || []).map(function (el) {
+            return {
+              lat: el.lat !== undefined ? el.lat : (el.center ? el.center.lat : null),
+              lon: el.lon !== undefined ? el.lon : (el.center ? el.center.lon : null),
+              name: (el.tags && (el.tags.name || el.tags['name:en'] || el.tags.description)) || null
+            };
+          }).filter(function (p) {
+            return p.lat !== null && p.lon !== null;
+          });
+          writeCachedPoiPoints(poi.id, snappedBbox, points);
+          return points;
+        } catch (e) {
+          if (e.isRateLimit) rateLimited = true;
+          console.warn('Overpass endpoint ' + OVERPASS_ENDPOINTS[i] + ' failed:', e);
+        }
+      }
+      var stale = readLatestCachedPoiPoints(poi.id);
+      if (stale) return stale;
+      if (rateLimited) {
+        var allLimitedError = new Error('rate_limited');
+        allLimitedError.isRateLimit = true;
+        throw allLimitedError;
+      }
+      setTimeout(function () {
+        flashPoiMessage('⚠️ POI data unavailable');
+      }, 300);
+      return [];
     }
 
     async function fetchWazeMobilePatrols(bounds) {
@@ -5352,7 +5776,7 @@
     function placePoiMarkersOnMap(targetMap, poi, points) {
       if (!targetMap) return;
       if (!targetMap.isStyleLoaded()) {
-        targetMap.once('load', function () {
+        targetMap.once('styledata', function () {
           if (isPoiOverlayOn && poiTypeEnabled[poi.id]) {
             placePoiMarkersOnMap(targetMap, poi, points);
           }
@@ -5368,7 +5792,7 @@
           '<div style="font-family:\'JetBrains Mono\',monospace;font-size:0.5rem;' +
           'font-weight:700;color:#0d0d12;padding:4px 6px;line-height:1.5;">' +
           poi.emoji + ' ' + poi.label +
-          (p.name ? '<br><span style="font-weight:400;color:#444;">' + p.name + '</span>' : '') +
+          (p.name ? '<br><span style="font-weight:400;color:#444;">' + escapeHtml(p.name) + '</span>' : '') +
           '</div>';
         var popup = new maplibregl.Popup({
           offset: 16,
@@ -5383,6 +5807,7 @@
           .setLngLat([p.lon, p.lat])
           .setPopup(popup)
           .addTo(targetMap);
+        marker.poiName = p.name || null;
         store[poi.id].push(marker);
       });
     }
@@ -5413,13 +5838,10 @@
         if (!sourceMarkers || sourceMarkers.length === 0) return;
         var points = sourceMarkers.map(function (m) {
           var ll = m.getLngLat();
-          var popup = m.getPopup();
-          var popupHtml = popup ? popup.getHTML() : '';
-          var nameMatch = popupHtml.match(/<span[^>]*>([^<]*)<\/span>/);
           return {
             lat: ll.lat,
             lon: ll.lng,
-            name: nameMatch ? nameMatch[1] : null
+            name: m.poiName || null
           };
         });
         removePoiMarkersForType(targetMap, poi.id);
@@ -5482,6 +5904,21 @@
     }
 
     var poiMinimizeTimer = null;
+    var poiPanelClickBound = false;
+
+    function onPoiPanelClick(e) {
+      var panel = document.getElementById('poiPanel');
+      if (panel && panel.classList.contains('minimized')) {
+        e.stopPropagation();
+        expandPoiPanel();
+      }
+    }
+
+    function bindPoiPanelClick(panel) {
+      if (poiPanelClickBound || !panel) return;
+      panel.addEventListener('click', onPoiPanelClick);
+      poiPanelClickBound = true;
+    }
 
     var poiWatchdogTimer = null;
     var POI_WATCHDOG_INTERVAL_MS = 5000;
@@ -5491,14 +5928,10 @@
       var activeMap = is3DMode ? map3d : map;
       var store = getPoiStore(activeMap || map);
       if (!store) return true;
-      var anyEnabled = false;
       for (var id in poiTypeEnabled) {
-        if (poiTypeEnabled[id]) {
-          anyEnabled = true;
-          if (!store[id] || store[id].length === 0) return false;
-        }
+        if (poiTypeEnabled[id] && (!store[id] || store[id].length === 0)) return false;
       }
-      return !anyEnabled || true;
+      return true;
     }
 
     function hasAnyPoiEnabled() {
@@ -5599,12 +6032,7 @@
         btn.classList.add('active');
         panel.classList.add('visible');
         panel.classList.remove('minimized');
-        panel.addEventListener('click', function (e) {
-          if (panel.classList.contains('minimized')) {
-            e.stopPropagation();
-            expandPoiPanel();
-          }
-        });
+        bindPoiPanelClick(panel);
         startPoiMinimizeTimer();
         startPoiWatchdog();
 
@@ -5662,6 +6090,8 @@
         var refMap = (is3DMode && map3d && map3d.isStyleLoaded()) ? map3d : map;
         if (!refMap || !refMap.isStyleLoaded()) return;
 
+        removeAllPoiMarkers(map);
+        removeAllPoiMarkers(map3d);
         setPoiLoading(true, false);
         var rateLimitHit = false;
         try {
@@ -5824,7 +6254,7 @@
                 </div>
                 <div class="summary-item">
                     <div class="summary-item-label">Total Data Points</div>
-                    <div class="summary-item-value" style="color:var(--accent-purple)">${altChart.data.datasets[0].data.length}</div>
+                    <div class="summary-item-value" style="color:var(--accent-purple)">${(altChart && altChart.data ? altChart.data.datasets[0].data.length : 0)}</div>
                 </div>
             </div>
         `;
@@ -6106,32 +6536,6 @@
         `;
     }
 
-    function resetDrivingStyle() {
-      drivingStyle = {
-        accelScore: 100,
-        brakeScore: 100,
-        smoothScore: 100,
-        accelEvents: 0,
-        brakeEvents: 0,
-        speedVarSum: 0,
-        speedSamples: 0,
-        lastSpeedForAccel: 0
-      };
-      const accelBar = document.getElementById('dsAccelBar');
-      const brakeBar = document.getElementById('dsBrakeBar');
-      const smoothBar = document.getElementById('dsSmoothBar');
-      if (accelBar) accelBar.style.width = '100%';
-      if (brakeBar) brakeBar.style.width = '100%';
-      if (smoothBar) smoothBar.style.width = '100%';
-      const accelVal = document.getElementById('dsAccelVal');
-      const brakeVal = document.getElementById('dsBrakeVal');
-      const smoothVal = document.getElementById('dsSmoothVal');
-      if (accelVal) accelVal.textContent = '100';
-      if (brakeVal) brakeVal.textContent = '100';
-      if (smoothVal) smoothVal.textContent = '100';
-      updateDrivingGauge(100);
-    }
-
     /* ===== FEATURE 4: REAL-TIME COST METER ===== */
     async function fetchIceFuelPrice() {
       if (iceFuelPriceLoading) return;
@@ -6157,13 +6561,13 @@
           }
         }
 
-        const response = await fetch('https://www.fuel-prices.eu/live/api.php?action=summary');
+        const response = await fetch('https://fuelwide.com/api/fuel-prices/italy');
         if (!response.ok) throw new Error('Fetch failed');
         const json = await response.json();
-        const italy = json.data.countries.find(c => c.country_code === 'IT');
-        if (!italy || !italy.fuels.diesel) throw new Error('No Italy diesel data');
+        const diesel = json.country && json.country.prices && json.country.prices.diesel;
+        if (!diesel) throw new Error('No Italy diesel data');
 
-        iceFuelPrice = parseFloat(italy.fuels.diesel.avg.toFixed(3));
+        iceFuelPrice = parseFloat(diesel.toFixed(3));
         localStorage.setItem(ICE_FUEL_PRICE_CACHE_KEY, JSON.stringify({
           price: iceFuelPrice,
           timestamp: Date.now()
@@ -6182,11 +6586,86 @@
       }
     }
 
+    function eurostatIndex(json, coords) {
+      let index = 0;
+      for (let i = 0; i < json.id.length; i++) {
+        const dim = json.id[i];
+        let pos = 0;
+        if (coords[dim] !== undefined) {
+          const found = json.dimension[dim].category.index[coords[dim]];
+          if (typeof found !== 'number') return null;
+          pos = found;
+        }
+        index = index * json.size[i] + pos;
+      }
+      return index;
+    }
+
+    function eurostatValue(json, coords) {
+      const index = eurostatIndex(json, coords);
+      if (index === null) return null;
+      const value = json.value[String(index)];
+      return typeof value === 'number' ? value : null;
+    }
+
+    function eurostatLatestValue(json, geo) {
+      const timeIndex = json.dimension.time.category.index;
+      const years = Object.keys(timeIndex).map(function (year) {
+        return parseInt(year, 10);
+      }).sort(function (a, b) {
+        return b - a;
+      });
+      for (let i = 0; i < years.length; i++) {
+        const value = eurostatValue(json, { geo: geo, time: String(years[i]) });
+        if (value !== null) return { year: years[i], co2: value };
+      }
+      return null;
+    }
+
+    function eurostatLatestPair(json, geo) {
+      const timeIndex = json.dimension.time.category.index;
+      const years = Object.keys(timeIndex).map(function (year) {
+        return parseInt(year, 10);
+      }).sort(function (a, b) {
+        return b - a;
+      });
+      for (let i = 0; i < years.length; i++) {
+        const total = eurostatValue(json, { geo: geo, time: String(years[i]), mot_nrg: 'TOTAL' });
+        const electric = eurostatValue(json, { geo: geo, time: String(years[i]), mot_nrg: 'ELC' });
+        if (total !== null && total > 0 && electric !== null && electric >= 0 && electric <= total) {
+          return { year: years[i], total: total, electric: electric };
+        }
+      }
+      return null;
+    }
+
+    async function fetchBevShare() {
+      const url = 'https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/road_eqr_carpda?format=JSON&lang=EN&geo=IT&geo=EU27_2020&mot_nrg=TOTAL&mot_nrg=ELC&unit=NR&sinceTimePeriod=2015';
+      try {
+        const response = await fetch(url);
+        if (!response.ok) return 0;
+        const json = await response.json();
+        const geos = json.dimension.geo.category.index && json.dimension.geo.category.index.IT !== undefined
+          ? ['IT', 'EU27_2020']
+          : ['EU27_2020'];
+        for (let g = 0; g < geos.length; g++) {
+          const pair = eurostatLatestPair(json, geos[g]);
+          if (pair) {
+            const share = pair.electric / pair.total;
+            if (share >= 0 && share < 0.5) return share;
+          }
+        }
+      } catch (error) {
+        console.warn('Failed to fetch BEV share, assuming none:', error);
+      }
+      return 0;
+    }
+
     async function fetchIceEfficiency() {
       if (iceEfficiencyLoading) return;
       iceEfficiencyLoading = true;
-      const CACHE_TTL = 24 * 60 * 60 * 1000;
-      const DEFAULT_EFFICIENCY = 17.2; // Km/L - ICCT/EEA European diesel fleet average
+      const CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+      const DEFAULT_EFFICIENCY = 17.2; // Km/L
       const effEl = document.getElementById('cmIceEfficiency');
       const statusEl = document.getElementById('cmIceEfficiencyStatus');
 
@@ -6206,25 +6685,25 @@
           }
         }
 
-        // Fetch from EEA CO2 emissions data and convert to fuel efficiency
-        const response = await fetch('https://www.eea.europa.eu/ims/co2-performance-of-new-passenger');
+        const url = 'https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/sdg_13_31?format=JSON&lang=EN&geo=IT&geo=EU27_2020&sinceTimePeriod=2015';
+        const response = await fetch(url);
         if (!response.ok) throw new Error('Fetch failed');
-        const html = await response.text();
+        const json = await response.json();
 
-        const co2Match = html.match(/(\d+\.?\d+)\s*g\s*CO2\/km/i);
-        if (co2Match) {
-          const co2PerKm = parseFloat(co2Match[1]);
-          const co2PerLiterDiesel = 2680;
-          const litersPerKm = co2PerKm / co2PerLiterDiesel;
-          const kmPerLiter = 1 / litersPerKm;
-          const realWorldAdjustment = 0.85;
-          iceEfficiency = parseFloat((kmPerLiter * realWorldAdjustment).toFixed(1));
-        } else {
-          throw new Error('Could not parse CO2 data');
-        }
+        let latest = eurostatLatestValue(json, 'IT');
+        if (!latest) latest = eurostatLatestValue(json, 'EU27_2020');
+        if (!latest) throw new Error('Could not parse CO2 data');
+
+        const bevShare = await fetchBevShare();
+        const co2NonBev = latest.co2 / (1 - bevShare);
+        const co2PerLiterDiesel = 2680;
+        const realWorldAdjustment = 0.85;
+        iceEfficiency = parseFloat(((co2PerLiterDiesel / co2NonBev) * realWorldAdjustment).toFixed(1));
+        if (!isFinite(iceEfficiency) || iceEfficiency <= 0) throw new Error('Invalid efficiency value');
 
         localStorage.setItem(ICE_EFFICIENCY_CACHE_KEY, JSON.stringify({
           efficiency: iceEfficiency,
+          bevShare: parseFloat(bevShare.toFixed(4)),
           timestamp: Date.now()
         }));
         if (effEl) effEl.textContent = iceEfficiency.toFixed(1) + ' Km/L';
@@ -6300,6 +6779,7 @@
         var wrapper = document.querySelector('.map-wrapper');
         if (!wrapper) return;
         updateMapBtnVisibility(wrapper.offsetHeight);
+        if (typeof ResizeObserver === 'undefined') return;
         var ro = new ResizeObserver(function (entries) {
           for (var i = 0; i < entries.length; i++) {
             updateMapBtnVisibility(entries[i].contentRect.height);
@@ -6329,6 +6809,7 @@
           }
         }
         updateBatteryLayout();
+        if (typeof ResizeObserver === 'undefined') return;
         var ro = new ResizeObserver(function () {
           updateBatteryLayout();
         });
@@ -6501,7 +6982,7 @@
 
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
-        navigator.serviceWorker.register('/sw.js', {
+        navigator.serviceWorker.register('./sw.js', {
           updateViaCache: 'none'
         }).then(function (registration) {
           console.log('ServiceWorker registration successful with scope: ', registration.scope);
