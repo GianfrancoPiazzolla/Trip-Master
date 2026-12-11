@@ -550,7 +550,7 @@ else arcColor = '#ff1744';  // 🔴 Red
 const angle = (score / 100) * 180;
 ```
 
-The gauge includes a **glow filter** (`#gaugeGlow`) for the score arc and uses `JetBrains Mono` for the numeric display.
+The gauge uses `JetBrains Mono` for the numeric display, and the color of the score arc follows the score.
 
 ---
 
@@ -566,15 +566,20 @@ Trip Master features a **dynamic financial analytics engine** that calculates th
 ### 📉 Live Fuel Price Integration ⛽
 
 To provide accurate comparisons, the app automatically fetches the latest **average diesel prices** (Italy) from external APIs:
-- **Source:** `fuel-prices.eu` 📡
+- **Source:** `fuelwide.com` (Italy diesel, European Commission Weekly Oil Bulletin data) 📡
 - **Update Frequency:** Every 6 hours (cached in `localStorage`) ⏱️
 - **Fallback:** Uses a baseline of **1.80 €/L** if the API is unreachable 🛠️
 
 ### 🏎️ ICE Efficiency Calibration 🧪
 
-The app derives a "typical" ICE efficiency based on official **EEA (European Environment Agency)** CO2 performance data:
-- **Source:** EEA CO2 emissions reports 📄
-- **Logic:** Converts average $g\text{CO}_2/\text{km}$ targets into a real-world adjusted **Km/L** figure (defaulting to ~17.2 Km/L for modern diesel fleets) 📉
+The app derives a "typical" ICE efficiency from official **Eurostat** CO2 performance data:
+- **CO₂ source:** Eurostat dataset `sdg_13_31` — average CO₂ emissions per km from new passenger cars (Italy, fallback EU-27) 📡
+- **BEV source:** Eurostat dataset `road_eqr_carpda` — new passenger cars by type of motor energy; its `ELC` (electric) and `TOTAL` counts give the share of zero-emission cars 📡
+- **Endpoints:** `ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/sdg_13_31` and `.../data/road_eqr_carpda` (JSON, CORS enabled)
+- **Update Frequency:** Every 7 days (cached in `localStorage`) ⏱️
+- **Logic:** Uses the newest yearly value, divides out the electric share (`CO₂ non-BEV = CO₂ / (1 − BEV share)`, same year and country) and converts g CO₂/km into **Km/L** (`2680 / CO₂ non-BEV × 0.85`, real-world adjustment); the label switches to `(live)` 📉
+- **Example (Italy 2025):** 113 g CO₂/km with 6.1 % electric cars → 120.4 g CO₂/km for combustion cars → **18.9 Km/L**
+- **Fallback:** Uses a baseline of **17.2 Km/L** if the API is unreachable, and no BEV correction if only the car-registration call fails 🛠️
 
 ### 🔢 Financial Formulas 🧮
 
@@ -2075,23 +2080,43 @@ Four POI layer types are defined in the `POI_TYPES` constant array:
 
 > ⚠️ **Disclaimer — POI availability:** POI markers depend on third-party services that are **outside Trip Master's control** and may fail or degrade without warning:
 >
-> - **Overpass API** (`overpass-api.de`) — public and unauthenticated, but aggressively rate-limited (HTTP 429). Periodic outages or prolonged unavailability across its mirrors can leave the **Speed Cameras**, **Road Closures**, and **EV Charging** layers empty.
+> - **Overpass API** — public and unauthenticated, and sometimes blocked per client IP or overloaded (HTTP 429, HTTP 502, query bans). Every request fails over across three mirrors before the layer is reported as unavailable, and successful answers are cached for 10 minutes.
+>
+> - **Cached POI data** — when all mirrors fail, Trip Master reuses the most recent answer from the local cache instead of leaving the layer empty.
 > - **Waze Live Map via `corsproxy.io`** — the free `corsproxy.io` tier now requires authentication and returns **HTTP 403** for unauthenticated requests, which can permanently disable the **Mobile Patrols** layer.
 >
 > Trip Master degrades gracefully in both cases (empty layer + `console.warn`), never crashing. If a POI layer loads no markers, first verify network connectivity and the upstream service status before reporting an issue.
 
 #### 🗺️ OpenStreetMap — Overpass API
 
-Road Closures, Speed Cameras, and EV Charging stations are fetched from the public Overpass API:
+Road Closures, Speed Cameras, and EV Charging stations are fetched from the public Overpass API. Requests go to the first mirror in `OVERPASS_ENDPOINTS` and move to the next one on any failure:
 
 ```
-POST https://overpass-api.de/api/interpreter
+POST {endpoint}
 Content-Type: application/x-www-form-urlencoded
 
 data=<OverpassQL query>
+
+OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter'
+]
 ```
 
-The bounding box for each query is derived from `refMap.getBounds()` and formatted as `south,west,north,east` in decimal degrees (5 decimal places).
+A mirror counts as failed when the request times out (`OVERPASS_TIMEOUT_MS = 20000`, enforced with `AbortController`), returns a non-2xx status, returns a body that is not JSON, or returns JSON with a `remark` or `error` field. The bounding box for each query is derived from `refMap.getBounds()` and formatted as `south,west,north,east` in decimal degrees.
+
+#### 💾 Bounding Box Snapping and Cache
+
+Before the query, the bounding box is snapped outward to a `POI_CACHE_GRID_DEG = 0.1` degree grid (about 11 km). Two nearby fetches then share one cache key, so driving does not repeat the same query.
+
+| 🔧 Constant | 📋 Value | 📖 Description |
+|---|---|---|
+| `POI_CACHE_KEY` | `tripmaster_poi_cache` | localStorage key that holds the cache |
+| `POI_CACHE_TTL_MS` | `600000` | Cache entry lifetime (10 minutes) |
+| `POI_CACHE_GRID_DEG` | `0.1` | Grid size in degrees used to snap the bounding box |
+
+Each cache entry is keyed `<poiId>@<south,west,north,east>` and stores `{ t, points }`. Expired entries are dropped on every write. A cached answer that is still fresh is returned without any network request. When all mirrors fail, `readLatestCachedPoiPoints()` returns the newest entry for that POI type, even if expired, and the label `⚠️ POI data unavailable` appears when no cache entry exists at all.
 
 **Road Closures query pattern:**
 
@@ -2147,9 +2172,15 @@ The response is filtered to retain only alerts where `type === 'POLICE'` or `sub
 | `togglePoiOverlay()` | Async. Toggles the overlay on/off. **On**: shows the panel, fetches all enabled POI types, stores the refresh anchor point. **Off**: hides the panel, removes all markers from both maps, resets `lastPoiRefreshPoint` to `null`. Blocked while `isPoiLoading` is `true`. |
 | `togglePoiType(poiId)` | Async. Toggles an individual POI layer. If enabling, fetches points for that type and places markers on both maps. If disabling, removes markers for that type from both maps. No-ops if `isPoiOverlayOn` is `false` or `isPoiLoading` is `true`. |
 | `fetchPointsForPoi(poi, refMap)` | Async router: calls `fetchWazeMobilePatrols()` for `source='waze'` types, or `fetchOsmPoi()` for `source='osm'` types. Returns a `{ lat, lon, name }[]` array. |
-| `fetchOsmPoi(poi, bbox)` | Async. POSTs the POI's Overpass QL query. Throws with `e.isRateLimit = true` on HTTP 429; returns `[]` on other errors. |
+| `fetchOsmPoi(poi, bbox)` | Async. Snaps the bbox to the cache grid and returns fresh cached points when available. Otherwise runs the Overpass QL query against each mirror in `OVERPASS_ENDPOINTS` until one answers, then caches the result. Falls back to the newest cached entry for that POI type. Throws with `e.isRateLimit = true` only when every mirror was rate-limited and no cache exists. |
+| `postOverpassQuery(endpoint, query)` | Async. POSTs one Overpass QL query to one mirror with a 20-second `AbortController` timeout. Throws on timeout, non-2xx status, invalid JSON, or a `remark` / `error` field. Sets `e.isRateLimit = true` on HTTP 429. |
+| `snapPoiBbox(bbox)` | Snaps `south,west,north,east` outward to the 0.1 degree grid and returns it with 3 decimals. |
+| `readCachedPoiPoints(poiId, bbox)` | Returns the cached points for that key when the entry is younger than `POI_CACHE_TTL_MS`; returns `null` otherwise. |
+| `readLatestCachedPoiPoints(poiId)` | Returns the points of the newest cache entry for a POI type, expired or not. |
+| `writeCachedPoiPoints(poiId, bbox, points)` | Removes expired entries, stores the new answer under `<poiId>@<bbox>`, and saves the cache to localStorage. |
+| `flashPoiMessage(text)` | Shows a short message in `#poiLoadingLabel` for 5 seconds. |
 | `fetchWazeMobilePatrols(bounds)` | Async. Fetches the Waze georss endpoint via corsproxy.io, filters police alerts, returns `{ lat, lon, name }[]`. Throws on rate limit (HTTP 429). |
-| `placePoiMarkersOnMap(targetMap, poi, points)` | Places a `maplibregl.Marker` for each point on `targetMap`. Defers via `targetMap.once('load', …)` if the map style is not yet loaded. Each marker includes a popup with the POI type label and optional name. |
+| `placePoiMarkersOnMap(targetMap, poi, points)` | Places a `maplibregl.Marker` for each point on `targetMap`. Defers via `targetMap.once('styledata', …)` if the map style is not yet loaded. Each marker includes a popup with the POI type label and optional name. |
 | `removePoiMarkersForType(targetMap, poiId)` | Removes and clears all markers for a specific POI type from `targetMap`. |
 | `removeAllPoiMarkers(targetMap)` | Iterates `POI_TYPES` and calls `removePoiMarkersForType` for every type on `targetMap`. |
 | `createPoiMarkerElement(emoji, color)` | Creates and returns a styled 28×28 px circular `HTMLDivElement` with the POI emoji, colored background, white border, and drop shadow. |
@@ -2191,7 +2222,7 @@ Popups use `JetBrains Mono` monospace font, open on marker click, and are closea
 
 ### ⚠️ Rate Limit Handling
 
-Both `fetchOsmPoi` and `fetchWazeMobilePatrols` detect HTTP 429 responses and throw an error with `e.isRateLimit = true`. The calling layer (`togglePoiOverlay`, `togglePoiType`, and the GPS-driven refresh loop) catches this flag and:
+Both `fetchOsmPoi` and `fetchWazeMobilePatrols` detect HTTP 429 responses and throw an error with `e.isRateLimit = true`. `fetchOsmPoi` throws the flag only when every mirror was rate-limited and no cached answer exists, so one busy mirror no longer stops the layer. The calling layer (`togglePoiOverlay`, `togglePoiType`, and the GPS-driven refresh loop) catches this flag and:
 
 1. Calls `setPoiLoading(true, true)` → displays `⛔ Server fetching delay!`
 2. Schedules `setPoiLoading(false)` after a **3-second timeout** before resuming normal operation
@@ -2316,14 +2347,10 @@ function areSelectedPoiMarkersPlotted() {
     var activeMap = is3DMode ? map3d : map;
     var store = getPoiStore(activeMap || map);
     if (!store) return true;
-    var anyEnabled = false;
     for (var id in poiTypeEnabled) {
-        if (poiTypeEnabled[id]) {
-            anyEnabled = true;
-            if (!store[id] || store[id].length === 0) return false;
-        }
+        if (poiTypeEnabled[id] && (!store[id] || store[id].length === 0)) return false;
     }
-    return !anyEnabled || true;
+    return true;
 }
 ```
 
@@ -2338,13 +2365,13 @@ The watchdog is managed by two functions:
 ```javascript
 function startPoiWatchdog() {
     stopPoiWatchdog();
-    poiWatchdogTimer = setTimeout(async function() {
+    poiWatchdogTimer = setTimeout(async function runWatchdog() {
         if (!isPoiOverlayOn) return;
         if (hasAnyPoiEnabled() && !areSelectedPoiMarkersPlotted()) {
             await forceReplotSelectedPoi();
-            poiWatchdogTimer = setTimeout(arguments.callee, POI_WATCHDOG_EXTENDED_MS);
+            poiWatchdogTimer = setTimeout(runWatchdog, POI_WATCHDOG_EXTENDED_MS);
         } else {
-            poiWatchdogTimer = setTimeout(arguments.callee, POI_WATCHDOG_INTERVAL_MS);
+            poiWatchdogTimer = setTimeout(runWatchdog, POI_WATCHDOG_INTERVAL_MS);
         }
     }, POI_WATCHDOG_INTERVAL_MS);
 }
@@ -2471,7 +2498,7 @@ function syncPoiMarkersToMap(sourceMap, targetMap) {
 1. 🚦 No-ops if the overlay is off, or if either map reference is null.
 2. 🔍 For each **enabled** POI type, reads the existing marker positions and popup names from `sourceMap`'s marker store.
 3. 🗑️ Removes any stale markers of that type from `targetMap`.
-4. 📍 Re-places fresh markers on `targetMap` at the same positions, reconstructing the popup HTML from the extracted name.
+4. 📍 Re-places fresh markers on `targetMap` at the same positions, with a new popup built from the type label and the name stored on the source marker.
 
 This means the user sees **zero loading delay** when toggling the map mode — markers are cloned in-memory from one instance to the other rather than re-fetched from the API.
 
@@ -2499,6 +2526,8 @@ async function switchPoiOverlay() {
         var refMap = (is3DMode && map3d && map3d.isStyleLoaded()) ? map3d : map;
         if (!refMap || !refMap.isStyleLoaded()) return;
 
+        removeAllPoiMarkers(map);
+        removeAllPoiMarkers(map3d);
         setPoiLoading(true, false);
         var rateLimitHit = false;
         try {
@@ -2533,7 +2562,7 @@ async function switchPoiOverlay() {
 
 | 🔧 Aspect | `switchPoiOverlay()` | `forceReplotSelectedPoi()` |
 |---|---|---|
-| 🗑️ Clears existing markers first | ❌ No — places on top of existing | ✅ Yes — full clear then replot |
+| 🗑️ Clears existing markers first | ✅ Yes — full clear, then refetch and replot | ✅ Yes — full clear then replot |
 | 🚦 Guards against `isPoiLoading` | ❌ No | ✅ Yes |
 | 📍 Trigger | Map mode switch (`toggle3DMap`) | Watchdog detects missing markers |
 | 🎯 Purpose | Ensure freshest data on mode switch | Self-heal after a display failure |
